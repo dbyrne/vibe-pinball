@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Claude Code session state
+.claude/
+
+# Godot editor cache (regenerated on import)
+.godot/
+*.import
+*.translation
+export.cfg
+export_presets.cfg
+
+# NN training and its artifacts live in a separate repo (see ./train/).
+train/
+replays/
+
+# Misc artifact files we don't want polluting the main repo
+*.gif
+*.mp4
+*.png
+*.npz
