@@ -43,6 +43,9 @@ const TARGET_FPS := 60.0
 
 const TRAIL_LENGTH := 24                # how many past frames make up the ball trail
 const FLASH_DURATION := 0.45            # seconds a bumper stays glowing after a hit
+const POPUP_DURATION := 0.8             # seconds a "+5" score popup stays visible
+const POPUP_RISE := 1.6                 # world-units the popup floats upward over its life
+const DRAIN_STAMP_DURATION := 1.3       # seconds the "DRAIN" text lingers on a drop
 const SPEED_LEVELS := [0.25, 0.5, 1.0, 2.0, 4.0]
 const FUNNEL_INDICES := [3, 4]          # convention: walls[3]=left funnel, walls[4]=right
 
@@ -67,6 +70,17 @@ var speed_idx: int = 2  # index into SPEED_LEVELS — default 1.0x
 # Per-player per-bumper flash timers (decay from FLASH_DURATION → 0).
 var p1_bumper_flash: PackedFloat32Array = PackedFloat32Array()
 var p2_bumper_flash: PackedFloat32Array = PackedFloat32Array()
+
+# Floating "+5" / "+3" score popups. Each entry: {pos: Vector2 (world), value: int,
+# ttl: float, side: 0|1}. Both lists are merged into `popups` for simpler iteration.
+var popups: Array = []
+
+# Drain stamp: shows a large "DRAIN" near the ball when a player drops it.
+# Each side has its own ttl + recorded position.
+var p1_drain_ttl: float = 0.0
+var p1_drain_pos: Vector2 = Vector2.ZERO
+var p2_drain_ttl: float = 0.0
+var p2_drain_pos: Vector2 = Vector2.ZERO
 
 var play_width: float = 10.0
 var play_height: float = 16.0
@@ -151,11 +165,18 @@ func _decay_flashes(dt: float) -> void:
 		p1_bumper_flash[i] = max(0.0, p1_bumper_flash[i] - dt)
 	for i in range(p2_bumper_flash.size()):
 		p2_bumper_flash[i] = max(0.0, p2_bumper_flash[i] - dt)
+	p1_drain_ttl = max(0.0, p1_drain_ttl - dt)
+	p2_drain_ttl = max(0.0, p2_drain_ttl - dt)
+	for p in popups:
+		p["ttl"] -= dt
+	popups = popups.filter(func(p): return p["ttl"] > 0.0)
 
 
-func _check_bumper_hit(key: String, prev_idx: int, curr_idx: int, flash_array: PackedFloat32Array) -> void:
+func _check_bumper_hit(key: String, prev_idx: int, curr_idx: int,
+		flash_array: PackedFloat32Array, side: int) -> void:
 	# Detect a transition where the cumulative bumper_hits counter went up;
-	# attribute the hit to whichever bumper is closest to the ball.
+	# attribute the hit to whichever bumper is closest to the ball, flash
+	# that bumper, and spawn a floating score popup over it.
 	var prev: Dictionary = frames[prev_idx].get(key, {})
 	var curr: Dictionary = frames[curr_idx].get(key, {})
 	var prev_hits: int = int(prev.get("bumper_hits", 0))
@@ -176,6 +197,30 @@ func _check_bumper_hit(key: String, prev_idx: int, curr_idx: int, flash_array: P
 			closest_idx = i
 	if closest_idx >= 0 and closest_idx < flash_array.size():
 		flash_array[closest_idx] = FLASH_DURATION
+		var b: Dictionary = bumpers[closest_idx]
+		var bp_arr: Array = b.get("pos", [0, 0])
+		var bp_world := Vector2(bp_arr[0], bp_arr[1])
+		var score_val := int(round(float(b.get("score", 5.0))))
+		popups.append({
+			"pos": bp_world,
+			"value": score_val,
+			"ttl": POPUP_DURATION,
+			"side": side,
+		})
+
+
+func _check_drain(key: String, prev_idx: int, curr_idx: int, side: int) -> void:
+	var prev_done: bool = bool(frames[prev_idx].get(key, {}).get("done", false))
+	var curr_done: bool = bool(frames[curr_idx].get(key, {}).get("done", false))
+	if curr_done and not prev_done:
+		var ball: Array = frames[curr_idx].get(key, {}).get("ball_pos", [0.0, 0.0])
+		var pos := Vector2(ball[0], ball[1])
+		if side == 0:
+			p1_drain_ttl = DRAIN_STAMP_DURATION
+			p1_drain_pos = pos
+		else:
+			p2_drain_ttl = DRAIN_STAMP_DURATION
+			p2_drain_pos = pos
 
 
 func _process(delta: float) -> void:
@@ -196,14 +241,19 @@ func _process(delta: float) -> void:
 		time_acc -= frame_dt
 		var prev: int = frame_idx
 		frame_idx = (frame_idx + 1) % frames.size()
-		# Detect bumper hits across this frame transition (only when not wrapping).
+		# Detect bumper hits and drains across this frame transition (only when not wrapping).
 		if frame_idx > prev:
-			_check_bumper_hit("p1", prev, frame_idx, p1_bumper_flash)
-			_check_bumper_hit("p2", prev, frame_idx, p2_bumper_flash)
+			_check_bumper_hit("p1", prev, frame_idx, p1_bumper_flash, 0)
+			_check_bumper_hit("p2", prev, frame_idx, p2_bumper_flash, 1)
+			_check_drain("p1", prev, frame_idx, 0)
+			_check_drain("p2", prev, frame_idx, 1)
 		else:
-			# Wrapped to start — clear any leftover flashes.
+			# Wrapped to start — clear any leftover flashes / popups / stamps.
 			p1_bumper_flash.fill(0.0)
 			p2_bumper_flash.fill(0.0)
+			popups.clear()
+			p1_drain_ttl = 0.0
+			p2_drain_ttl = 0.0
 	queue_redraw()
 
 
@@ -219,6 +269,9 @@ func _input(event: InputEvent) -> void:
 				paused = false
 				p1_bumper_flash.fill(0.0)
 				p2_bumper_flash.fill(0.0)
+				popups.clear()
+				p1_drain_ttl = 0.0
+				p2_drain_ttl = 0.0
 				queue_redraw()
 			KEY_COMMA:
 				if paused:
@@ -258,8 +311,11 @@ func _draw() -> void:
 	var f: Dictionary = frames[frame_idx]
 	_render_player(f, "p1", 0, "P1", COL_BALL_P1, p1_bumper_flash)
 	_render_player(f, "p2", 1, "P2", COL_BALL_P2, p2_bumper_flash)
+	_draw_score_popups()
+	_draw_drain_stamps()
 	_draw_progress_bar(f, size)
 	_draw_center_hud(f)
+	_draw_key_hints(size)
 
 
 func _render_player(frame_data: Dictionary, key: String, side: int, label: String,
@@ -343,15 +399,24 @@ func _render_player(frame_data: Dictionary, key: String, side: int, label: Strin
 	var rest_pivots: Array = p_machine.get("flipper_pivot_rest", pivots)
 	var lengths: Array = p_machine.get("flipper_length", [1.0, 1.0])
 	var angles: Array = p_frame.get("flipper_angle", [0.0, 0.0])
-	var flipper_color: Color = COL_FLIPPER.lerp(Color("ff3333"), spread)
+	var actions: Array = p_frame.get("action", [false, false])
+	var base_flipper_color: Color = COL_FLIPPER.lerp(Color("ff3333"), spread)
 	for k in range(2):
 		var pivot: Vector2 = Vector2(pivots[k][0], pivots[k][1])
 		var length_v: float = float(lengths[k])
 		var angle: float = float(angles[k])
+		var pressed: bool = bool(actions[k]) if k < actions.size() else false
 		var tip: Vector2 = pivot + Vector2(cos(angle), sin(angle)) * length_v
-		draw_line(_world_to_screen(pivot, side), _world_to_screen(tip, side),
-				flipper_color, 5.0)
-		draw_circle(_world_to_screen(pivot, side), 3.0, flipper_color)
+		var screen_pivot: Vector2 = _world_to_screen(pivot, side)
+		var screen_tip: Vector2 = _world_to_screen(tip, side)
+		if pressed:
+			# Soft yellow halo on the line + a brighter highlight ring at the pivot.
+			var glow_col := Color("ffd60a")
+			draw_line(screen_pivot, screen_tip, Color(glow_col.r, glow_col.g, glow_col.b, 0.4), 11.0)
+			draw_circle(screen_pivot, 7.0, Color(glow_col.r, glow_col.g, glow_col.b, 0.35))
+		var fc: Color = base_flipper_color.lerp(Color("ffd60a"), 0.35) if pressed else base_flipper_color
+		draw_line(screen_pivot, screen_tip, fc, 5.0)
+		draw_circle(screen_pivot, 3.0, fc)
 		# Ghost rest pivot when the flipper has been shifted away.
 		if spread > 0.05 and k < rest_pivots.size():
 			var rest_pivot: Vector2 = Vector2(rest_pivots[k][0], rest_pivots[k][1])
@@ -381,6 +446,55 @@ func _render_player(frame_data: Dictionary, key: String, side: int, label: Strin
 	else:
 		draw_string(font, ind_pos, "OPPONENT PRESSURE: 0.0%",
 				HORIZONTAL_ALIGNMENT_LEFT, -1, 12, Color(1, 1, 1, 0.5))
+
+
+func _draw_score_popups() -> void:
+	var font: Font = ThemeDB.fallback_font
+	for p in popups:
+		var ttl: float = float(p["ttl"])
+		var t: float = 1.0 - clampf(ttl / POPUP_DURATION, 0.0, 1.0)  # 0 → 1 over life
+		var rise: float = POPUP_RISE * t
+		var alpha: float = clampf(1.2 - t, 0.0, 1.0)  # plateau then fade
+		var world_pos: Vector2 = p["pos"] + Vector2(0.0, rise)
+		var side: int = int(p["side"])
+		var screen_pos: Vector2 = _world_to_screen(world_pos, side)
+		var col := Color("ffe066")
+		col.a = alpha
+		var text: String = "+%d" % int(p["value"])
+		# Drop a shadow for legibility on the bumper colour.
+		var shadow := Color(0.0, 0.0, 0.0, alpha * 0.7)
+		draw_string(font, screen_pos + Vector2(-12, -2), text,
+				HORIZONTAL_ALIGNMENT_CENTER, 24, 18, shadow)
+		draw_string(font, screen_pos + Vector2(-12, -3), text,
+				HORIZONTAL_ALIGNMENT_CENTER, 24, 18, col)
+
+
+func _draw_drain_stamps() -> void:
+	var font: Font = ThemeDB.fallback_font
+	for side_data in [[0, p1_drain_ttl, p1_drain_pos], [1, p2_drain_ttl, p2_drain_pos]]:
+		var side: int = side_data[0]
+		var ttl: float = side_data[1]
+		var pos: Vector2 = side_data[2]
+		if ttl <= 0.0:
+			continue
+		var t: float = 1.0 - clampf(ttl / DRAIN_STAMP_DURATION, 0.0, 1.0)
+		var alpha: float = clampf(1.2 - t, 0.0, 1.0)
+		var col := Color("ff3344")
+		col.a = alpha
+		var screen_pos: Vector2 = _world_to_screen(pos + Vector2(0, 0.5 + t * 1.5), side)
+		var text := "DRAIN!"
+		# Big bold-ish stamp with shadow.
+		draw_string(font, screen_pos + Vector2(-30, 1), text,
+				HORIZONTAL_ALIGNMENT_CENTER, 60, 24, Color(0.0, 0.0, 0.0, alpha * 0.7))
+		draw_string(font, screen_pos + Vector2(-30, 0), text,
+				HORIZONTAL_ALIGNMENT_CENTER, 60, 24, col)
+
+
+func _draw_key_hints(size: Vector2) -> void:
+	var font: Font = ThemeDB.fallback_font
+	var hint := "SPACE pause   ,/.  speed/step   R restart   M replay viewer   Q quit"
+	draw_string(font, Vector2(TABLE_MARGIN.x, size.y - 8.0),
+			hint, HORIZONTAL_ALIGNMENT_LEFT, -1, 11, Color(1, 1, 1, 0.45))
 
 
 func _draw_progress_bar(f: Dictionary, size: Vector2) -> void:
